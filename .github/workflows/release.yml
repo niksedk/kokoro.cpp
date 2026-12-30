@@ -14,7 +14,7 @@ on:
 # Pin a single ONNX Runtime version for all three platforms so the resulting
 # binaries are ABI-consistent and reproducible. Bump together when upgrading.
 env:
-  ONNXRUNTIME_VERSION: 1.20.1
+  ONNXRUNTIME_VERSION: 1.32.0
 
 jobs:
   windows-cpu:
@@ -36,6 +36,9 @@ jobs:
           $url = "https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-win-x64-$ver.zip"
           Write-Host "Downloading $url"
           Invoke-WebRequest -Uri $url -OutFile onnxruntime.zip
+          if ((Get-FileHash onnxruntime.zip -Algorithm SHA256).Hash -ne 'aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127') {
+            throw "ONNX Runtime checksum mismatch"
+          }
           Expand-Archive -Path onnxruntime.zip -DestinationPath . -Force
           $extracted = Resolve-Path "onnxruntime-win-x64-$ver"
           "ONNXRUNTIME_ROOT=$extracted" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -132,6 +135,7 @@ jobs:
           url="https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-linux-x64-$ver.tgz"
           echo "Downloading $url"
           curl -L --fail "$url" -o onnxruntime.tgz
+          echo "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503  onnxruntime.tgz" | shasum -a 256 -c -
           tar -xzf onnxruntime.tgz
           extracted="$PWD/onnxruntime-linux-x64-$ver"
           echo "ONNXRUNTIME_ROOT=$extracted" >> "$GITHUB_ENV"
@@ -232,6 +236,7 @@ jobs:
           url="https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-linux-aarch64-$ver.tgz"
           echo "Downloading $url"
           curl -L --fail "$url" -o onnxruntime.tgz
+          echo "81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af81a1939  onnxruntime.tgz" | shasum -a 256 -c -
           tar -xzf onnxruntime.tgz
           extracted="$PWD/onnxruntime-linux-aarch64-$ver"
           echo "ONNXRUNTIME_ROOT=$extracted" >> "$GITHUB_ENV"
@@ -328,6 +333,7 @@ jobs:
           url="https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-osx-arm64-$ver.tgz"
           echo "Downloading $url"
           curl -L --fail "$url" -o onnxruntime.tgz
+          echo "8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043  onnxruntime.tgz" | shasum -a 256 -c -
           tar -xzf onnxruntime.tgz
           extracted="$PWD/onnxruntime-osx-arm64-$ver"
           echo "ONNXRUNTIME_ROOT=$extracted" >> "$GITHUB_ENV"

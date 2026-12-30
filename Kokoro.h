@@ -51,7 +51,10 @@ public:
 private:
     Ort::Env env_;
     Ort::Session session_{nullptr};
-    Ort::AllocatorWithDefaultOptions allocator_;
+    const char* token_input_ = "tokens";
+    std::string output_name_;
+    bool integer_speed_ = false;
+    const std::vector<float>& lookup_voice(const std::string& name) const;
     
     // Placeholder for voices data: map from name to vector
     std::map<std::string, std::vector<float>> voices_;

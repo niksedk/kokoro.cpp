@@ -3,16 +3,9 @@
 #include <fstream>
 #include <sstream>
 #include <regex>
-#include <numeric>
+#include <limits>
+#include <stdexcept>
 #include <cstring>
-
-// Helper to trim audio (simple amplitude based silence removal)
-std::vector<float> trim_audio(const std::vector<float>& audio, int sample_rate, float threshold_db = 60.0f) {
-    // This is a simplified implementation. 
-    // A proper one would compute RMS in frames.
-    // For now, we just return the audio as is or do a simple amplitude trim
-    return audio; 
-}
 
 Kokoro::Kokoro(const std::string& model_path, const std::string& voices_path, const std::string& vocab_path) 
     : env_(ORT_LOGGING_LEVEL_WARNING, "Kokoro")
@@ -29,6 +22,18 @@ Kokoro::Kokoro(const std::string& model_path, const std::string& voices_path, co
 #else
     session_ = Ort::Session(env_, model_path.c_str(), session_options);
 #endif
+
+    // Resolve the model schema once. Speed type is independent of the token name.
+    Ort::AllocatorWithDefaultOptions allocator;
+    output_name_ = session_.GetOutputNameAllocated(0, allocator).get();
+    for (size_t i = 0; i < session_.GetInputCount(); ++i) {
+        const std::string name = session_.GetInputNameAllocated(i, allocator).get();
+        if (name == "input_ids") token_input_ = "input_ids";
+        if (name == "speed") {
+            integer_speed_ = session_.GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetElementType()
+                             == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+        }
+    }
 
     // Load voices
     load_voices(voices_path);
@@ -108,19 +113,23 @@ void Kokoro::load_voices(const std::string& voices_path) {
         std::vector<float> style(dim);
         in.read(reinterpret_cast<char*>(style.data()), dim * sizeof(float));
         
-        voices_[name] = style;
+        voices_[name] = std::move(style);
     }
     
     std::cout << "Loaded " << voices_.size() << " voices from " << voices_path << std::endl;
 }
 
 std::vector<float> Kokoro::get_voice_style(const std::string& name) {
-    if (voices_.find(name) != voices_.end()) {
-        return voices_.at(name);
-    }
+    return lookup_voice(name);
+}
+
+const std::vector<float>& Kokoro::lookup_voice(const std::string& name) const {
+    auto it = voices_.find(name);
+    if (it != voices_.end()) return it->second;
     std::cerr << "Voice " << name << " not found. Using default." << std::endl;
     if (!voices_.empty()) return voices_.begin()->second;
-    return std::vector<float>(256, 0.0f);
+    static const std::vector<float> silence(256, 0.0f);
+    return silence;
 }
 
 std::vector<std::string> Kokoro::get_voice_names() const {
@@ -138,7 +147,7 @@ bool Kokoro::has_voice(const std::string& name) const {
 
 std::vector<std::string> Kokoro::_split_phonemes(const std::string& phonemes) {
     std::vector<std::string> batches;
-    std::regex re("([.,!?;])");
+    static const std::regex re("([.,!?;])");
     std::sregex_token_iterator it(phonemes.begin(), phonemes.end(), re, {-1, 0}); // -1 for non-match, 0 for match
     std::sregex_token_iterator end;
 
@@ -147,7 +156,8 @@ std::vector<std::string> Kokoro::_split_phonemes(const std::string& phonemes) {
     for (; it != end; ++it) {
         std::string part = *it;
         // Removing leading/trailing whitespace
-        part = std::regex_replace(part, std::regex("^\\s+|\\s+$"), "");
+        static const std::regex whitespace("^\\s+|\\s+$");
+        part = std::regex_replace(part, whitespace, "");
         
         if (part.empty()) continue;
 
@@ -181,20 +191,11 @@ std::pair<std::vector<float>, int> Kokoro::_create_audio(
 
     std::vector<int> tokens_raw = tokenizer_->tokenize(truncated_phonemes);
     
-    // Debug: print phonemes and tokens
-    std::cout << "Phonemes: " << truncated_phonemes << std::endl;
-    std::cout << "Tokens: ";
-    for(int t : tokens_raw) std::cout << t << " ";
-    std::cout << std::endl;
+    // Zero padding at both ends.
+    std::vector<int64_t> tokens(tokens_raw.size() + 2, 0);
+    std::copy(tokens_raw.begin(), tokens_raw.end(), tokens.begin() + 1);
+    const int64_t input_shape[] = {1, static_cast<int64_t>(tokens.size())};
 
-    // Add start and end tokens (0)
-    std::vector<int64_t> tokens = {0};
-    for (int t : tokens_raw) tokens.push_back(t);
-    tokens.push_back(0);
-    
-    // Prepare inputs
-    std::vector<int64_t> input_shape = {1, (int64_t)tokens.size()};
-    
     // Prepare voice style
     // Voice loaded from npy is a stack of styles indexed by token length (MAX_PHONEME_LENGTH x STYLE_DIM)    
     const int STYLE_DIM = 256;
@@ -213,74 +214,29 @@ std::pair<std::vector<float>, int> Kokoro::_create_audio(
         selected_style = voice;
     }
 
-    std::vector<int64_t> style_shape = {1, (int64_t)selected_style.size()};
-    std::vector<int64_t> speed_shape = {1};
-    std::vector<float> speed_tensor = {speed};
-
-   
-    const char* input_names[] = {"tokens", "style", "speed"};
-    const char* input_names_new[] = {"input_ids", "style", "speed"};
-    
-    // Querying model inputs is possible but let's just assume one set for this translation or use a check.
-    // For brevity, I'll use the older "tokens" set as default or try to match python logic if I can access names.
-    
-    bool use_new_schema = false;
-    size_t num_inputs = session_.GetInputCount();
-    for(size_t i=0; i<num_inputs; i++) {
-        auto name_ptr = session_.GetInputNameAllocated(i, allocator_);
-        if (std::string(name_ptr.get()) == "input_ids") {
-            use_new_schema = true;
-        }
+    const int64_t style_shape[] = {1, static_cast<int64_t>(selected_style.size())};
+    const int64_t speed_shape[] = {1};
+    const char* inputs[] = {token_input_, "style", "speed"};
+    const char* outputs[] = {output_name_.c_str()};
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    if (!std::isfinite(speed) || speed <= 0 ||
+        (integer_speed_ && static_cast<double>(speed) > std::numeric_limits<int32_t>::max())) {
+        throw std::invalid_argument("Invalid speech speed");
     }
-
-    std::vector<const char*> inputs;
-    if (use_new_schema) {
-        inputs = {"input_ids", "style", "speed"};
-    } else {
-        inputs = {"tokens", "style", "speed"};
-    }
-    
-    std::vector<Ort::Value> input_tensors;
-    
-    // Create tensors
-    auto memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    
-    input_tensors.push_back(Ort::Value::CreateTensor<int64_t>(
-        memory_info, tokens.data(), tokens.size(), input_shape.data(), input_shape.size()));
-        
-    input_tensors.push_back(Ort::Value::CreateTensor<float>(
-        memory_info, selected_style.data(), selected_style.size(), style_shape.data(), style_shape.size()));
-    
-    if (use_new_schema) {
-        static int speed_int = (int)speed; 
-        input_tensors.push_back(Ort::Value::CreateTensor<int>(
-            memory_info, &speed_int, 1, speed_shape.data(), speed_shape.size()));
-    } else {
-        input_tensors.push_back(Ort::Value::CreateTensor<float>(
-            memory_info, speed_tensor.data(), speed_tensor.size(), speed_shape.data(), speed_shape.size()));
-    }
-
-    // Check model output name usually
-    // Or get it from session
-    auto out_name_ptr = session_.GetOutputNameAllocated(0, allocator_);
-    std::vector<const char*> output_names_vec = {out_name_ptr.get()};
-
-    auto output_tensors = session_.Run(
-        Ort::RunOptions{nullptr},
-        inputs.data(),
-        input_tensors.data(),
-        input_tensors.size(),
-        output_names_vec.data(),
-        1
-    );
-    
-    // allocator_.Free(out_name, allocator_.Info()); // Handled by smart pointer
+    int32_t speed_int = integer_speed_ ? std::max<int32_t>(1, static_cast<int32_t>(speed)) : 0;
+    Ort::Value tensors[] = {
+        Ort::Value::CreateTensor<int64_t>(memory, tokens.data(), tokens.size(), input_shape, 2),
+        Ort::Value::CreateTensor<float>(memory, selected_style.data(), selected_style.size(), style_shape, 2),
+        integer_speed_ ? Ort::Value::CreateTensor<int32_t>(memory, &speed_int, 1, speed_shape, 1)
+                       : Ort::Value::CreateTensor<float>(memory, &speed, 1, speed_shape, 1)
+    };
+    auto output_tensors = session_.Run(Ort::RunOptions{nullptr}, inputs, tensors, 3, outputs, 1);
 
     float* floatarr = output_tensors[0].GetTensorMutableData<float>();
     size_t output_len = output_tensors[0].GetTensorTypeAndShapeInfo().GetElementCount();
     
     std::vector<float> audio(floatarr, floatarr + output_len);
-    return {audio, SAMPLE_RATE};
+    return {std::move(audio), SAMPLE_RATE};
 }
 
 std::pair<std::vector<float>, int> Kokoro::create(
@@ -298,15 +254,17 @@ std::pair<std::vector<float>, int> Kokoro::create(
     auto batched_phonemes = _split_phonemes(phonemes);
     std::vector<float> full_audio;
     
+    // Trimming was a no-op. Avoid copying the waveform for a single subtitle.
+    (void)trim;
+    if (batched_phonemes.size() == 1) {
+        return _create_audio(batched_phonemes.front(), voice_style, speed);
+    }
     for (const auto& batch : batched_phonemes) {
-        auto [audio_part, sr] = _create_audio(batch, voice_style, speed);
-        if (trim) {
-            audio_part = trim_audio(audio_part, sr);
-        }
+        auto audio_part = _create_audio(batch, voice_style, speed).first;
         full_audio.insert(full_audio.end(), audio_part.begin(), audio_part.end());
     }
     
-    return {full_audio, SAMPLE_RATE};
+    return {std::move(full_audio), SAMPLE_RATE};
 }
 
 std::pair<std::vector<float>, int> Kokoro::create(
@@ -316,5 +274,5 @@ std::pair<std::vector<float>, int> Kokoro::create(
     bool is_phonemes,
     bool trim
 ) {
-    return create(text, get_voice_style(voice_name), speed, is_phonemes, trim);
+    return create(text, lookup_voice(voice_name), speed, is_phonemes, trim);
 }

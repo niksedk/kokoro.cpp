@@ -145,6 +145,9 @@ void handle_synthesize(synth_context& ctx, const httplib::Request& req,
     try {
         std::lock_guard<std::mutex> lock(ctx.mu);
         result = ctx.tts.create(text, voice, speed);
+    } catch (const std::invalid_argument& e) {
+        send_error(res, 400, e.what());
+        return;
     } catch (const std::exception& e) {
         send_error(res, 500, std::string("synthesis failed: ") + e.what());
         return;
