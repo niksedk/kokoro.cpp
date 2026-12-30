@@ -366,8 +366,11 @@ jobs:
           exe=$(find build -name kokoro-tts-server -type f -perm +111 | head -n 1)
           if [ -z "$exe" ]; then echo "kokoro-tts-server not found" >&2; exit 1; fi
           cp "$exe" "$stage/"
-          # Copy ONNX Runtime shared libs (versioned + symlinks)
-          find "$ONNXRUNTIME_ROOT/lib" -name 'libonnxruntime*.dylib' \( -type f -o -type l \) -exec cp -a {} "$stage/" \;
+          # Copy only the install name used by the server. Recursive searches also
+          # find the identically named DWARF file in the runtime's dSYM bundle.
+          cp -L "$ONNXRUNTIME_ROOT/lib/libonnxruntime.1.dylib" "$stage/"
+          otool -L "$stage/kokoro-tts-server" | grep -F '@rpath/libonnxruntime.1.dylib'
+          otool -hv "$stage/libonnxruntime.1.dylib" | grep -w DYLIB
           cp -R dict/ "$stage/dict/"
           cp README.md "$stage/"
           echo "Staged files:"
