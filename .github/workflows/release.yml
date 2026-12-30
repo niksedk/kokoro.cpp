@@ -6,6 +6,10 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      windows_only:
+        description: 'Only rebuild Windows packages'
+        type: boolean
+        default: false
       version:
         description: 'Release tag (e.g. v0.1.0). Leave empty to only upload zips as workflow artifacts without creating a release.'
         required: false
@@ -19,7 +23,7 @@ env:
 jobs:
   windows-cpu:
     name: Windows x64 (CPU)
-    runs-on: windows-latest
+    runs-on: windows-2022
     permissions:
       contents: write
 
@@ -110,6 +114,7 @@ jobs:
 
   linux-cpu:
     name: Linux x64 (CPU)
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -211,6 +216,7 @@ jobs:
 
   linux-arm64:
     name: Linux ARM64 (CPU)
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-22.04-arm
     permissions:
       contents: write
@@ -312,6 +318,7 @@ jobs:
 
   macos-arm64:
     name: macOS ARM64 (CPU)
+    if: ${{ !inputs.windows_only }}
     runs-on: macos-latest
     permissions:
       contents: write
